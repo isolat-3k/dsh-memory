@@ -1,0 +1,11 @@
+{
+  "name": "dsh-memory-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./host.js",
+  "exports": {
+    ".": "./host.js",
+    "./package.json": "./package.json"
+  }
+}
