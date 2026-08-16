@@ -46,8 +46,8 @@ dsh-memory/
 {
   "total-char": <所有 content 的字符总数>,
   "total-session": <handles 数组长度>,
-  "budget-char": 2000,
-  "budget-single-char": 200,
+  "budget-char": 4000,
+  "budget-single-char": 600,
   "budget-session": 100,
   "handles": [ { "title", "content", "hash", "modified", "injected" } ]
 }
@@ -56,7 +56,9 @@ dsh-memory/
 - `handles` 数组按 `modified`（毫秒时间戳）从新到旧排序，越新越靠前。
 - `title` 即 session id；`hash` 为 title+content 的 6 位十六进制字符串哈希；
   `modified` 为最后一次更新的毫秒时间戳。
-- `injected` 为该 session 已注入过（见过）的其他 handle 哈希数组，只增不减。
+- `injected` 为该 session 已注入过（见过）的其他 handle 哈希数组；记账时
+  同步清理已不在 handles 中的过期哈希（对应 handle 被更新或被挤掉），
+  不会无限增长。
 
 - **喂食**：主 session 每个 turn 结束时，插件把该 turn 的对话内容渲染成 XML
   （真人用户输入、模型输出、模型调用工具；合成注入全滤掉；工具结果默认只给
@@ -93,8 +95,8 @@ dsh-memory/
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `model` | `deepseek-v4-flash` | 记忆子代理模型（provider 固定 `deepseek-official`） |
-| `budget-char` | 2000 | 全部记忆 content 的总字符预算 |
-| `budget-single-char` | 200 | 单条记忆 content 的字符预算 |
+| `budget-char` | 4000 | 全部记忆 content 的总字符预算 |
+| `budget-single-char` | 600 | 单条记忆 content 的字符预算 |
 | `budget-session` | 100 | 记忆条数（session 数）预算 |
 
 - 保存后写入 `memory-docs/settings.json`；新预算立即生效（`update-handle`

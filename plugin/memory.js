@@ -436,6 +436,9 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
    * `<近期记忆>` 块并异步记账；当前 session 没有 handle 时：先建一个
    * content 为空的 handle 并记下全部哈希，再全量返回（「有对话内容但
    * handle 被淘汰」的太旧会话额外带 `<p>` 提示）；无内容返回 null。
+   * 记账之外多一步：injected 里若含已不在 handles 中的过期哈希（对应
+   * handle 被更新或被挤掉），即使没有新哈希也触发一次记账，让 store
+   * 把过期哈希清掉，防止 injected 无限增长。
    * @param sessionId - 进入新轮第一步的 session id。
    * @param session - 该 session 对象（判断「太旧」用）。
    * @param doc - handles 文档（peek 缓存或刚 load）。
@@ -445,9 +448,14 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
     const others = doc.handles.filter(item => item && item.title !== sessionId)
     if (own) {
       // 有 handle：差量注入
-      const known = new Set(Array.isArray(own.injected) ? own.injected : [])
+      const ownInjected = Array.isArray(own.injected) ? own.injected : []
+      const known = new Set(ownInjected)
       const missing = others.filter(item => !known.has(item.hash))
-      if (missing.length > 0) {
+      // 过期哈希：injected 里有、但当前 handles 里已不存在（被更新或被挤掉）
+      const liveHashes = new Set(doc.handles.map(item => item && item.hash))
+      const hasStale = ownInjected.some(hash => !liveHashes.has(hash))
+      if (missing.length > 0 || hasStale) {
+        if (hasStale) console.log(`[MEM-DIAG] planInjection: ${sessionId} 的 injected 含过期哈希，触发清理记账`)
         void store.recordInjected(sessionId, missing.map(item => item.hash)).catch(err => {
           logger.warn(`[memory] 记录已注入哈希失败（${sessionId}）：${String((err && err.message) || err)}`)
         })

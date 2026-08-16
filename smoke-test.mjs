@@ -255,7 +255,7 @@ const tick = () => sleep(30)
   assert.equal(doc['total-char'], '内容A2'.length + '内容B'.length, '统计应重新计算')
 
   // 7.5 单条预算硬拒绝
-  await assert.rejects(store.update('s1', 'x'.repeat(201)), /单条预算/, '超过 budget-single-char 应被拒绝')
+  await assert.rejects(store.update('s1', 'x'.repeat(601)), /单条预算/, '超过 budget-single-char 应被拒绝')
   doc = JSON.parse(await readFile(file, 'utf8'))
   assert.equal(doc['total-char'], '内容A2'.length + '内容B'.length, '拒绝后文件不应变化')
 
@@ -299,7 +299,7 @@ const tick = () => sleep(30)
   const legacy = createHandlesStore(legacyFile, logger)
   await writeFile(legacyFile, '[]')
   const migrated = await legacy.load()
-  assert.ok(Array.isArray(migrated.handles) && migrated['budget-char'] === 2000, '旧格式数组应迁移为新结构')
+  assert.ok(Array.isArray(migrated.handles) && migrated['budget-char'] === 4000, '旧格式数组应迁移为新结构')
 
   // 7.9 设置来源预算优先：getBudgets 提供的值压过文件内预算字段
   const overrideFile = join(dir, 'handles-override.json')
@@ -322,6 +322,41 @@ const tick = () => sleep(30)
   doc = JSON.parse(await readFile(overrideFile, 'utf8'))
   assert.deepEqual(doc.handles.map(h => h.title), ['b'], '设置的总预算 10 应压过文件的 1000')
   assert.equal(doc['total-char'], 6)
+
+  // 7.10 recordInjected 清理过期哈希：并入新哈希时，把已不在 handles 中的旧哈希清掉
+  const pruneFile = join(dir, 'handles-prune.json')
+  await writeFile(pruneFile, JSON.stringify({
+    'total-char': 0,
+    'total-session': 0,
+    'budget-char': 4000,
+    'budget-single-char': 600,
+    'budget-session': 100,
+    handles: [
+      { title: 'a', content: 'Aa', hash: 'hashA', modified: 3000, injected: ['dead-1', 'hashB'] },
+      { title: 'b', content: 'Bb', hash: 'hashB', modified: 2000, injected: [] },
+      { title: 'c', content: 'Cc', hash: 'hashC', modified: 1000, injected: [] },
+    ],
+  }))
+  const prune = createHandlesStore(pruneFile, logger)
+  await prune.recordInjected('a', ['hashC'])
+  doc = JSON.parse(await readFile(pruneFile, 'utf8'))
+  assert.deepEqual([...doc.handles.find(h => h.title === 'a').injected].sort(), ['hashB', 'hashC'], '过期哈希 dead-1 应被清理，新哈希 hashC 应并入')
+
+  // 7.11 纯清理：没有新哈希时也清过期哈希（被更新/被挤掉的 handle 留下的旧哈希）
+  await writeFile(pruneFile, JSON.stringify({
+    'total-char': 0,
+    'total-session': 0,
+    'budget-char': 4000,
+    'budget-single-char': 600,
+    'budget-session': 100,
+    handles: [
+      { title: 'a', content: 'Aa', hash: 'hashA', modified: 3000, injected: ['dead-2'] },
+      { title: 'b', content: 'Bb', hash: 'hashB', modified: 2000, injected: [] },
+    ],
+  }))
+  await prune.recordInjected('a', [])
+  doc = JSON.parse(await readFile(pruneFile, 'utf8'))
+  assert.deepEqual(doc.handles.find(h => h.title === 'a').injected, [], '纯清理应把过期哈希全部清掉')
 
   assert.equal(simpleHash(''), simpleHash(''), '空串哈希稳定可复现')
   await rm(dir, { recursive: true, force: true })
@@ -484,6 +519,7 @@ const tick = () => sleep(30)
   doc = JSON.parse(await readFile(handlesFile, 'utf8'))
   own = doc.handles.find(h => h.title === 's3')
   assert.ok(own.injected.includes(simpleHash('s2\n记忆B2')), '新哈希应记入 injected')
+  assert.ok(!own.injected.includes(hashB), 's2 更新后，旧哈希 hashB 应从 s3 的 injected 清理')
 
   // 9.5 太旧会话（有对话内容但 handle 被淘汰）→ 全量注入 + 提示
   const staleSession = {
@@ -518,6 +554,40 @@ const tick = () => sleep(30)
     async () => ({ kind: 'enter', messages: [] }),
   )
   assert.equal(decision.messages.length, 0, '空输入步骤不应注入')
+
+  // 9.10 纯清理：injected 含过期哈希但无新哈希 → 不注入内容，仅记账清理过期哈希
+  {
+    const dir2 = await mkdtemp(join(tmpdir(), 'dsh-memory-prune-'))
+    const handlesFile2 = join(dir2, 'handles.json')
+    const hashY = simpleHash('y2\n记忆Y')
+    await writeFile(handlesFile2, JSON.stringify({
+      'total-char': 6,
+      'total-session': 2,
+      'budget-char': 4000,
+      'budget-single-char': 600,
+      'budget-session': 100,
+      handles: [
+        { title: 'x1', content: '记忆X', hash: simpleHash('x1\n记忆X'), modified: 2000, injected: ['dead-hash', hashY] },
+        { title: 'y2', content: '记忆Y', hash: hashY, modified: 1000, injected: [] },
+      ],
+    }))
+    let preStep2
+    const memory2 = createMemoryModule(
+      { on: (event, cb) => { preStep2 = cb; return () => {} }, logger },
+      { memoryDir: dir2, getSoul: async () => '人设', logger },
+    )
+    decision = await preStep2(
+      { agent: { id: 'x1', session: { id: 'x1', events: [] } }, messages: [{ id: 'user-msg' }], step: 1, signal },
+      async () => ({ kind: 'enter', messages: [{ id: 'user-msg' }] }),
+    )
+    assert.equal(decision.messages.length, 1, '无新哈希但有过期哈希时不应注入内容')
+    await tick()
+    const doc2 = JSON.parse(await readFile(handlesFile2, 'utf8'))
+    const ownX = doc2.handles.find(h => h.title === 'x1')
+    assert.ok(!ownX.injected.includes('dead-hash'), '过期哈希应被清理')
+    assert.ok(ownX.injected.includes(hashY), '仍存活的哈希应保留')
+    await rm(dir2, { recursive: true, force: true })
+  }
 
   await tick() // 等 9.5 触发的异步 recordInjected 落盘，避免删目录撞上写盘
   await rm(dir, { recursive: true, force: true })

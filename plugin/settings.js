@@ -12,8 +12,8 @@ import { resolve } from 'node:path'
 /** 默认设置（与 handles.json 默认预算一致）。 */
 export const DEFAULT_MEMORY_SETTINGS = Object.freeze({
   model: 'deepseek-v4-flash',
-  'budget-char': 2000,
-  'budget-single-char': 200,
+  'budget-char': 4000,
+  'budget-single-char': 600,
   'budget-session': 100,
 })
 
