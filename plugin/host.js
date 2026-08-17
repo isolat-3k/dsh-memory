@@ -28,6 +28,12 @@
 // 手动重启当前会话的记忆子代理并立即重建记忆条目。
 //
 // 功能五（/soul-injection 命令）：手动把 SOUL.md 注入当前会话（不检查会话内容）。
+//
+// 功能六（环境记忆索引注入）：agent/session-start 时读取
+// memory-docs/memory-of-env/INDEX.md 注入会话，作为本机环境的目录概览。
+// 主会话：与 SOUL 同一时机（且会话无对话内容时）一并注入；记忆子代理：
+// 跳过 SOUL、注入环境索引（它负责维护 memory-of-env，开工前先看到目录）。
+// 文件缺失或为空时跳过并记录提示。
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { realpathSync } from 'node:fs'
@@ -37,6 +43,8 @@ import { createMemorySettings, DEFAULT_MEMORY_SETTINGS } from './settings.js'
 
 const PLUGIN_NAME = 'dsh-memory'
 const SOUL_FILENAME = 'SOUL.md'
+const ENV_INDEX_DIR = 'memory-of-env'
+const ENV_INDEX_FILENAME = 'INDEX.md'
 
 // 项目根目录：plugin/ 的上一级。realpathSync 兜底 —— 即使 DSH 以
 // --preserve-symlinks 启动（module URL 停留在 profile node_modules 的符号链接上），
@@ -59,7 +67,7 @@ function memoryDir() {
   return env && String(env).trim() ? resolve(String(env).trim()) : DEFAULT_MEMORY_DIR
 }
 
-export const inject = ['agents', 'webServer', 'llm', 'commands']
+export const inject = ['agents', 'webServer', 'llm', 'commands', 'tools']
 
 /** 读取 SOUL.md 当前内容；失败返回空串（调用方各自记录）。 */
 async function readSoul() {
@@ -90,11 +98,11 @@ async function injectSoulTo(agent) {
     return { ok: false, empty: true, text: `${soulPath} 为空，没有可注入的内容` }
   }
   const content = [
-    '【角色与根本约束】',
+    '<角色和根本约束>',
     '',
     trimmed,
     '',
-    '【角色与根本约束结束】',
+    '</角色和根本约束>',
   ].join('\n')
   try {
     agent.inject({
@@ -107,14 +115,105 @@ async function injectSoulTo(agent) {
   return { ok: true, empty: false, text: `已注入 SOUL.md（${content.length} 字符）` }
 }
 
+/**
+ * 读取 memory-of-env/INDEX.md 并以 plugin 来源注入指定 agent（与 SOUL 同一时机）。
+ * 文件缺失或为空时跳过注入（empty=true），不视为错误——环境记忆可以尚未建立。
+ * @param agent - 注入目标（需有 inject 方法）。
+ * @returns { ok, empty, text }：语义同 injectSoulTo。
+ */
+async function injectEnvIndexTo(agent) {
+  const indexPath = resolve(memoryDir(), ENV_INDEX_DIR, ENV_INDEX_FILENAME)
+  let idx
+  try {
+    idx = await readFile(indexPath, 'utf8')
+  } catch (err) {
+    return { ok: false, empty: false, text: `读取 ${indexPath} 失败：${String((err && err.message) || err)}` }
+  }
+  const trimmed = idx.trim()
+  if (!trimmed) {
+    return { ok: false, empty: true, text: `${indexPath} 为空，没有可注入的内容` }
+  }
+  const content = [
+    '<用户本机环境>',
+    '<p>需要环境详情时，用 read-env-file 工具读取对应文件（文件名见 INDEX 里的 name）</p>',
+    '<INDEX>',
+    trimmed,
+    '</INDEX>',
+    '</用户本机环境>',
+  ].join('\n')
+  try {
+    agent.inject({
+      content: [{ type: 'text', text: content }],
+      source: { kind: 'plugin', plugin: PLUGIN_NAME },
+    })
+  } catch (err) {
+    return { ok: false, empty: false, text: `注入失败（agent 可能已 dispose）：${String((err && err.message) || err)}` }
+  }
+  return { ok: true, empty: false, text: `已注入环境记忆索引（${content.length} 字符）` }
+}
+
+/**
+ * 读取 memory-of-env 下的一个环境记忆文件全文（主 agent 的 read-env-file 工具用）。
+ * 只接受纯 .md 文件名（无目录分隔符），resolve 不会逃出目录，防止路径穿越。
+ * @param filename - 文件名（不含目录，如 node.md）。
+ * @returns 文件全文。
+ */
+async function readEnvFile(filename) {
+  const name = String(filename || '').trim()
+  if (!/^[A-Za-z0-9_.\-]+\.md$/.test(name)) {
+    throw new Error(`read-env-file: 文件名非法：${name || '(空)'}（只允许 memory-of-env 下的 .md 文件，如 node.md）`)
+  }
+  const target = resolve(memoryDir(), ENV_INDEX_DIR, name)
+  try {
+    return await readFile(target, 'utf8')
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      throw new Error(`read-env-file: ${name} 不存在（先看 INDEX 里的 name 确认文件名）`)
+    }
+    throw new Error(`read-env-file: 读取失败：${String((err && err.message) || err)}`)
+  }
+}
+
 export function apply(ctx) {
-  // [MEM-DIAG] 临时诊断日志（排查注入/喂食静默失效，定位后整体删除）
-  console.log(`[MEM-DIAG] dsh-memory apply() 已执行, memoryDir=${memoryDir()}`)
+  // —— 主 agent 的 read-env-file 工具：读取 memory-of-env 下的环境记忆详情 ——
+  // （记忆子代理在 memory.js 里另行注册自己的 read/edit 工具，restrict 后互不影响）
+  const tools = ctx.get('tools')
+  if (tools && typeof tools.register === 'function') {
+    const disposer = tools.register({
+      name: 'read-env-file',
+      description: '读取本机环境记忆目录 memory-of-env 下的一个文件全文。参数 filename 为文件名（不含目录，如 node.md）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          filename: { type: 'string', description: '文件名（不含目录，如 node.md）。' },
+        },
+        required: ['filename'],
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: String(value) }],
+      },
+      async execute(args) {
+        return readEnvFile(args && args.filename)
+      },
+    })
+    if (typeof disposer === 'function') ctx.effect(() => disposer)
+  } else {
+    ctx.logger.warn('[memory] tools 服务不可用，主 agent 的 read-env-file 未注册')
+  }
+
   ctx.on('agent/session-start', ({ agent }) => {
     // 记忆子代理不注入 SOUL：SOUL 的约束对它不适用
     // （它的 persona 里有 SOUL 全文，仅作为「主 agent 是谁」的参照）
     if (String(agent.id).startsWith(MEMORY_CHILD_ID_PREFIX)) {
+      // 记忆子代理不注入 SOUL（其 persona 里已有 SOUL 全文作为参照）；
+      // 但注入环境索引：它负责维护 memory-of-env，开工前先看到目录现状。
       ctx.logger.info(`[memory] 跳过记忆子代理 ${agent.id} 的 SOUL 注入`)
+      void (async () => {
+        const envResult = await injectEnvIndexTo(agent)
+        if (envResult.ok || envResult.empty) ctx.logger.info(`[memory] ${envResult.text}`)
+        else ctx.logger.warn(`[memory] 跳过注入：${envResult.text}`)
+      })()
       return
     }
     // 只在会话没有对话内容时注入：每次想要注入先判断，session 已有内容就停止。
@@ -135,6 +234,9 @@ export function apply(ctx) {
       const result = await injectSoulTo(agent)
       if (result.ok || result.empty) ctx.logger.info(`[memory] ${result.text}`)
       else ctx.logger.warn(`[memory] 跳过注入：${result.text}`)
+      const envResult = await injectEnvIndexTo(agent)
+      if (envResult.ok || envResult.empty) ctx.logger.info(`[memory] ${envResult.text}`)
+      else ctx.logger.warn(`[memory] 跳过注入：${envResult.text}`)
     })()
   })
 

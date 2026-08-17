@@ -9,6 +9,7 @@
 //   已有上下文）——agent 开始本轮第一次行动之前即拿到近期记忆。
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
+import { readFile, writeFile } from 'node:fs/promises'
 import { createHandlesStore } from './store.js'
 
 const PLUGIN_NAME = 'dsh-memory'
@@ -115,6 +116,13 @@ export function buildMemorySystemPrompt(soul, budgetSingleChar) {
     '没有新信息时不要调用工具。工具调用结果默认只给你占位符，只有当你判断',
     '该结果对记忆有关键价值时才调用 get-tool-result 取原文。',
     '',
+    '环境记忆维护：memory-of-env 目录存放「用户本机环境」的记忆（主 agent 跑命令、',
+    '查看文件时发现的本机环境事实）。喂食内容里提到本机环境信息时，你负责维护它：',
+    '- 每个环境主题一个 .md 文件：front-matter（name/description）+ 详细描述，name 即文件名（不含 .md）。',
+    '- INDEX.md 是目录索引：每项 = 序号 + name（文件名）+ description（一句话短描述），项间 --- 分隔。',
+    '- 流程：先 read-env-file 查看现状，再 edit-env-file 精确修改；新主题先创建文件，再登记进 INDEX.md。',
+    '没有发现新的环境信息时不要动这些文件。',
+    '',
     roleBlock,
     '',
     '<你可以使用的tools>',
@@ -123,6 +131,10 @@ export function buildMemorySystemPrompt(soul, budgetSingleChar) {
     '- update-handle：参数 content 是你最新的完整压缩记忆字符串。',
     '  每次都是覆盖式更新整个记忆，不是增量追加。',
     `  content 的总长度不能超过 ${budgetSingleChar} 字符。`,
+    '- read-env-file：参数 filename（如 node.md），返回 memory-of-env 下该文件全文。',
+    '- edit-env-file：参数 filename/oldText/newText，把文件里唯一精确匹配的 oldText 替换为 newText；',
+    '  文件不存在时 oldText 传空字符串、newText 传完整内容，即创建新文件。',
+    '  注意：filename 只能使用 ASCII 字符（如 node.md、git-state.md），中文等非 ASCII 文件名会被拒绝。',
     '</你可以使用的tools>',
   ].join('\n')
 }
@@ -181,6 +193,24 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
       budgetSession: config && config.budgetSession,
     }
   })
+
+  // 环境记忆目录：memory-docs/memory-of-env（多个 md 文件 + INDEX.md 索引）
+  const envDir = resolve(memoryDir, 'memory-of-env')
+
+  /**
+   * 校验环境记忆文件名并解析为 memory-of-env 内的绝对路径。
+   * 只接受纯文件名（字母/数字/下划线/点/连字符 + .md），无目录分隔符，
+   * resolve 不会逃出 envDir，防止路径穿越。
+   * @param filename - 文件名（不含目录）。
+   * @returns 绝对路径。
+   */
+  function envFileTarget(filename) {
+    const name = String(filename || '').trim()
+    if (!/^[A-Za-z0-9_.\-]+\.md$/.test(name)) {
+      throw new Error(`环境记忆文件名非法：${name || '(空)'}（只允许 memory-of-env 下的 .md 文件，如 node.md）`)
+    }
+    return resolve(envDir, name)
+  }
 
   // 主 session id → 记忆状态
   const sessionStates = new Map()
@@ -297,6 +327,87 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
             return `记忆已更新（${entry.hash}）`
           },
         })
+        tools.register({
+          name: 'read-env-file',
+          description: '读取 memory-of-env 目录下的一个环境记忆文件全文。参数 filename 为文件名（不含目录，如 node.md）。',
+          parameters: {
+            type: 'object',
+            properties: {
+              filename: { type: 'string', description: '文件名（不含目录，如 node.md）。' },
+            },
+            required: ['filename'],
+          },
+          output: {
+            schema: { type: 'string' },
+            render: (_args, value) => [{ type: 'text', text: String(value) }],
+          },
+          async execute(args) {
+            const target = envFileTarget(args && args.filename)
+            let text
+            try {
+              text = await readFile(target, 'utf8')
+            } catch (err) {
+              if (err && err.code === 'ENOENT') {
+                throw new Error(`read-env-file: ${String((args && args.filename) || '')} 不存在（先看 INDEX.md 确认文件名）`)
+              }
+              throw new Error(`read-env-file: 读取失败：${String((err && err.message) || err)}`)
+            }
+            return text
+          },
+        })
+        tools.register({
+          name: 'edit-env-file',
+          description: '编辑 memory-of-env 目录下的一个环境记忆文件（与主对话 edit 工具语义一致）：文件存在时把其中唯一精确匹配的 oldText 替换为 newText；文件不存在时 oldText 传空字符串、newText 传完整内容，即创建新文件。filename 为文件名（不含目录，如 node.md）。',
+          parameters: {
+            type: 'object',
+            properties: {
+              filename: { type: 'string', description: '文件名（不含目录，如 node.md）。' },
+              oldText: { type: 'string', description: '要替换的原文（须与文件内容精确匹配且唯一）；创建新文件时传空字符串。' },
+              newText: { type: 'string', description: '替换后的新文本；创建新文件时为完整文件内容。' },
+            },
+            required: ['filename', 'oldText', 'newText'],
+          },
+          output: {
+            schema: { type: 'string' },
+            render: (_args, value) => [{ type: 'text', text: String(value) }],
+          },
+          async execute(args) {
+            const filename = String((args && args.filename) || '')
+            const oldText = typeof (args && args.oldText) === 'string' ? args.oldText : ''
+            const newText = typeof (args && args.newText) === 'string' ? args.newText : ''
+            const target = envFileTarget(filename)
+            let text
+            try {
+              text = await readFile(target, 'utf8')
+            } catch (err) {
+              if (err && err.code === 'ENOENT') {
+                // 创建新文件：oldText 必须为空、newText 为完整内容
+                if (oldText !== '') {
+                  throw new Error(`edit-env-file: ${filename} 不存在；创建新文件请把 oldText 传空字符串、newText 传完整内容`)
+                }
+                if (newText.trim() === '') {
+                  throw new Error(`edit-env-file: 新建 ${filename} 时 newText 不能为空`)
+                }
+                await writeFile(target, newText, 'utf8')
+                return `已创建 ${filename}（${newText.length} 字符）`
+              }
+              throw new Error(`edit-env-file: 读取失败：${String((err && err.message) || err)}`)
+            }
+            if (oldText === '') {
+              throw new Error(`edit-env-file: ${filename} 已存在；oldText 必须非空且与文件内容精确匹配`)
+            }
+            const index = text.indexOf(oldText)
+            if (index < 0) {
+              throw new Error(`edit-env-file: 在 ${filename} 里找不到 oldText（请先 read-env-file 确认原文）`)
+            }
+            if (text.indexOf(oldText, index + 1) >= 0) {
+              throw new Error(`edit-env-file: oldText 在 ${filename} 里出现多次，请提供更长的唯一上下文`)
+            }
+            const updated = text.slice(0, index) + newText + text.slice(index + oldText.length)
+            await writeFile(target, updated, 'utf8')
+            return `已编辑 ${filename}`
+          },
+        })
       }
       // 记忆子代理用设置里选择的模型（provider 固定 deepseek-official，不跟随主对话模型）。
       // 旧子代理的会话日志是持久化的：同 id 再次 create 会被持久化层拒绝
@@ -315,8 +426,6 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
         })
       } catch (createErr) {
         if (typeof ctx.agents.resume !== 'function') throw createErr
-        // [MEM-DIAG] 临时诊断
-        console.log(`[MEM-DIAG] ensureMemoryChild: create 被拒（${String((createErr && createErr.message) || createErr)}），走 resume`)
         logger.info(`[memory] 创建 ${childId} 被拒（${String((createErr && createErr.message) || createErr)}），改为 resume 恢复其持久化会话`)
         try {
           handle = await ctx.agents.resume({ resumeSessionId: childId, agentOptions, setup })
@@ -325,8 +434,6 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
         }
       }
       state.childHandle = handle
-      // [MEM-DIAG] 临时诊断
-      console.log(`[MEM-DIAG] ensureMemoryChild: 子代理已就绪 ${childId}`)
       logger.info(`[memory] 已为主会话 ${parentId} 接回记忆子代理 ${childId}`)
       return handle
     } finally {
@@ -348,8 +455,6 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
   async function restart(parentId, parentSession) {
     const childId = `${MEMORY_CHILD_ID_PREFIX}${parentId}`
     const state = stateFor(parentId)
-    // [MEM-DIAG] 临时诊断
-    console.log(`[MEM-DIAG] /memory-restart 开始: ${parentId}`)
     // 1. 等潜在的在途创建完成（避免与旧创建并发抢同一个 session id）
     while (state.childCreating) {
       await new Promise(ok => setTimeout(ok, 50))
@@ -362,8 +467,6 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
         await old.dispose()
         logger.info(`[memory] /memory-restart：已销毁旧记忆子代理 ${childId}`)
       } catch (err) {
-        // [MEM-DIAG] 临时诊断
-        console.log(`[MEM-DIAG] restart: 销毁旧子代理失败: ${String((err && err.message) || err)}`)
         logger.warn(`[memory] /memory-restart：销毁旧记忆子代理失败：${String((err && err.message) || err)}`)
       }
     }
@@ -394,8 +497,6 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
     let fed = false
     if (xml) {
       try {
-        // [MEM-DIAG] 临时诊断
-        console.log(`[MEM-DIAG] restart: 向新子代理 followup 完整历史`)
         handle.agent.followup({
           id: randomUUID(),
           role: 'user',
@@ -413,8 +514,6 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
         fed = true
         logger.info(`[memory] /memory-restart：已向 ${childId} 喂食完整对话历史`)
       } catch (err) {
-        // [MEM-DIAG] 临时诊断
-        console.log(`[MEM-DIAG] restart: 重建后喂食失败: ${String((err && err.message) || err)}`)
         // 重建后的首轮喂食失败：标记异常并丢弃句柄，下次喂食自动恢复
         state.broken = true
         state.busy = false
@@ -455,7 +554,6 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
       const liveHashes = new Set(doc.handles.map(item => item && item.hash))
       const hasStale = ownInjected.some(hash => !liveHashes.has(hash))
       if (missing.length > 0 || hasStale) {
-        if (hasStale) console.log(`[MEM-DIAG] planInjection: ${sessionId} 的 injected 含过期哈希，触发清理记账`)
         void store.recordInjected(sessionId, missing.map(item => item.hash)).catch(err => {
           logger.warn(`[memory] 记录已注入哈希失败（${sessionId}）：${String((err && err.message) || err)}`)
         })
@@ -487,23 +585,20 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
         const decision = await next()
         const { agent, messages, step, signal } = payload || {}
         const sessionId = String((agent && agent.id) || '')
-        // [MEM-DIAG] 临时诊断日志（排查注入/喂食静默失效，定位后整体删除）
-        if (step === 1 && sessionId && !sessionId.startsWith(MEMORY_CHILD_ID_PREFIX)) {
-          console.log(`[MEM-DIAG] pre-step step1: session=${sessionId} kind=${decision && decision.kind} claimed=${Array.isArray(messages) ? messages.length : '?'}`)
-        }
         if (decision.kind !== 'enter') return decision
         if (signal && typeof signal.throwIfAborted === 'function') signal.throwIfAborted()
         if (step !== 1) return decision
         if (!sessionId || sessionId.startsWith(MEMORY_CHILD_ID_PREFIX)) return decision
+        // handles 只注入主 agent：任何子 agent（meta.origin='subagent'，含其他插件
+        // 派发的子代理与 fork）都不注入——避免无关记忆注入、也避免为子代理建空 handle。
+        const sessionMeta = agent && agent.session && agent.session.meta
+        if (sessionMeta && sessionMeta.origin === 'subagent') return decision
         if (!Array.isArray(messages) || messages.length === 0) return decision
         let doc = store.peek()
         if (!doc) {
-          // [MEM-DIAG] 临时诊断
-          console.log(`[MEM-DIAG] pre-step: peek 无缓存，将异步 load (${sessionId})`)
           try {
             doc = await store.load()
           } catch (err) {
-            console.log(`[MEM-DIAG] pre-step: load 失败 (${sessionId}): ${String((err && err.message) || err)}`)
             logger.warn(`[memory] 注入前读取 handles 失败（${sessionId}）：${String((err && err.message) || err)}`)
             return decision
           }
@@ -511,8 +606,6 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
         const text = planInjection(sessionId, agent.session, doc)
         if (!text) return decision
         if (!Array.isArray(decision.messages)) return decision
-        // [MEM-DIAG] 临时诊断
-        console.log(`[MEM-DIAG] pre-step: 向 ${sessionId} 第 ${step} 步追加注入近期记忆`)
         logger.info(`[memory] 已向 ${sessionId} 第 ${step} 步追加注入近期记忆`)
         return { kind: 'enter', messages: [...decision.messages, makeInjectedMessage(text)] }
       })
@@ -527,10 +620,10 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
   function onSessionEvent(session, event) {
     if (!session || !event) return
     const sessionId = String(session.id)
-    // [MEM-DIAG] 临时诊断日志（排查注入/喂食静默失效，定位后整体删除）
-    if (event.type === 'turn/start' || event.type === 'turn/end' || event.type === 'session/disposed') {
-      console.log(`[MEM-DIAG] onSessionEvent ${event.type} session=${sessionId} turn=${event.data && event.data.turn}`)
-    }
+    // 记忆只服务主 agent：任何子 agent 会话（meta.origin='subagent'）都不喂食、
+    // 不建记忆子代理——否则子代理的对话会被写成 handles、污染记忆库。
+    const sessionMeta = session.meta
+    if (sessionMeta && sessionMeta.origin === 'subagent') return
     // 记忆子代理自己的日志不喂也不注入；但它的 turn 边界是权威事件流，
     // 用来跟踪对应主 session 的「运行中」状态（followup 返回 void，无 Promise 可等）。
     if (childIds.has(sessionId) || sessionId.startsWith(MEMORY_CHILD_ID_PREFIX)) {
@@ -562,33 +655,21 @@ export function createMemoryModule(ctx, { memoryDir, getSoul, getConfig, logger 
         const events = turnBuffer.events
         turnBuffer.turn = null
         turnBuffer.events = []
-        // [MEM-DIAG] 临时诊断
-        console.log(`[MEM-DIAG] turn/end: turn=${turn} bufferedEvents=${events.length}`)
-        if (turn === null || turn === undefined || events.length === 0) {
-          console.log(`[MEM-DIAG] turn/end 早退：buffer 为空（turn/start 没收到？）`)
-          return
-        }
+        if (turn === null || turn === undefined || events.length === 0) return
         const { xml } = renderTurnFeed(turn, events, state)
-        if (!xml) {
-          console.log(`[MEM-DIAG] turn/end 早退：xml 为空`)
-          return
-        }
+        if (!xml) return
         void (async () => {
           try {
             const handle = await ensureMemoryChild(sessionId)
-            console.log(`[MEM-DIAG] 喂食: followup <turn${turn}> 给 ${sessionId} 的子代理`)
             handle.agent.followup({
               id: randomUUID(),
               role: 'user',
               content: [{ type: 'text', text: xml }],
               source: { kind: 'plugin', plugin: PLUGIN_NAME },
             })
-            console.log(`[MEM-DIAG] 喂食: followup 返回成功 (${sessionId})`)
             state.broken = false
             logger.info(`[memory] 已向 ${sessionId} 的记忆子代理追加 <turn${turn}> 喂食`)
           } catch (err) {
-            // [MEM-DIAG] 临时诊断
-            console.log(`[MEM-DIAG] 喂食失败 (${sessionId}): ${String(err && err.message)}`)
             // 喂食失败（子代理已死等）：标记异常，丢弃死句柄并尝试 dispose，
             // 下次喂食 ensureMemoryChild 会走 create→resume 兜底自愈。
             state.broken = true
